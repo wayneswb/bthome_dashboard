@@ -86,6 +86,46 @@ h1 {
   gap: 10px 12px;
 }
 
+.range-picker {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.03);
+}
+
+.range-btn {
+  padding: 6px 12px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: color 0.18s ease, background 0.18s ease;
+}
+
+.range-btn:hover {
+  color: var(--text);
+}
+
+.range-btn.is-active {
+  color: var(--text);
+  background: rgba(56, 189, 248, 0.16);
+  box-shadow: inset 0 0 0 1px rgba(56, 189, 248, 0.35);
+}
+
+.range-btn:focus-visible {
+  outline: 2px solid rgba(56, 189, 248, 0.65);
+  outline-offset: 2px;
+}
+
 .badge {
   display: inline-flex;
   align-items: center;
@@ -608,6 +648,15 @@ h1 {
 @media (max-width: 460px) {
   .topbar {
     align-items: flex-start;
+  }
+
+  .range-picker {
+    order: 3;
+    width: 100%;
+  }
+
+  .range-btn {
+    flex: 1;
   }
 
   .status {

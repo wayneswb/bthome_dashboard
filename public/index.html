@@ -16,6 +16,12 @@
         <p class="eyebrow">BTHome v2 · 家庭看板</p>
         <h1>家里的温湿度</h1>
       </div>
+      <div class="range-picker" id="ranges" role="group" aria-label="显示时间范围">
+        <button class="range-btn is-active" type="button" data-hours="24">24 小时</button>
+        <button class="range-btn" type="button" data-hours="48">48 小时</button>
+        <button class="range-btn" type="button" data-hours="168">7 天</button>
+        <button class="range-btn" type="button" data-hours="720">30 天</button>
+      </div>
       <div class="status">
         <span id="badge" class="badge badge--loading"><span class="badge-dot"></span><span class="badge-text">连接中…</span></span>
         <span id="updated" class="updated">—</span>

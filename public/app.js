@@ -13,10 +13,12 @@
     badgeText: document.querySelector("#badge .badge-text"),
     updated: document.getElementById("updated"),
     refresh: document.getElementById("refresh"),
+    ranges: document.getElementById("ranges"),
     template: document.getElementById("sensor-card"),
   };
 
   const params = new URLSearchParams(location.search);
+  const MAX_HOURS = 31 * 24;
 
   const state = {
     payload: null,
@@ -24,9 +26,19 @@
     fromApi: false,
     error: null,
     loading: false,
+    reloadQueued: false,
     lastLoadedAt: null,
+    // null 表示未指定，先使用服务端配置的默认区间。
+    hours: initialHours(),
     demoForced: params.has("demo") || location.protocol === "file:",
   };
+
+  function initialHours() {
+    const value = Number(params.get("hours"));
+    return Number.isFinite(value) && value > 0
+      ? clamp(value, 1, MAX_HOURS)
+      : null;
+  }
 
   let chartSeq = 0;
 
@@ -35,7 +47,8 @@
   /* ------------------------------------------------------------------ */
 
   async function fetchPayload() {
-    const res = await fetch(API_URL, {
+    const query = state.hours ? `?hours=${encodeURIComponent(state.hours)}` : "";
+    const res = await fetch(API_URL + query, {
       cache: "no-store",
       headers: { Accept: "application/json" },
     });
@@ -57,6 +70,7 @@
       if (state.demoForced) throw new Error("演示模式");
       const raw = await fetchPayload();
       state.payload = normalize(raw, raw.demo ? "demo" : "live");
+      state.hours = state.payload.hours;
       state.mode = raw.demo ? "demo" : "live";
       state.fromApi = true;
       state.error = null;
@@ -66,7 +80,8 @@
         state.mode = "error";
         state.error = err instanceof Error ? err.message : String(err);
       } else {
-        state.payload = normalize(makeDemoPayload(), "demo");
+        const hours = state.hours || 24;
+        state.payload = normalize(makeDemoPayload(hours), "demo");
         state.mode = "demo";
         state.fromApi = false;
         state.error = err instanceof Error ? err.message : String(err);
@@ -77,11 +92,15 @@
       el.refresh.disabled = false;
       el.refresh.classList.remove("is-spinning");
       render();
+      if (state.reloadQueued) {
+        state.reloadQueued = false;
+        load();
+      }
     }
   }
 
   function normalize(payload, mode) {
-    const hours = clamp(Number(payload.history_hours) || 24, 1, 168);
+    const hours = clamp(Number(payload.history_hours) || 24, 1, MAX_HOURS);
     const serverTime = Number.isFinite(Number(payload.server_time))
       ? Number(payload.server_time) * 1000
       : Date.now();
@@ -155,6 +174,35 @@
     el.updated.textContent = state.lastLoadedAt
       ? `更新于 ${clock(state.lastLoadedAt)}`
       : "—";
+    updateRangeButtons();
+  }
+
+  function updateRangeButtons() {
+    const hours = state.payload ? state.payload.hours : state.hours;
+    for (const button of el.ranges.querySelectorAll(".range-btn")) {
+      button.classList.toggle(
+        "is-active",
+        Number(button.dataset.hours) === hours
+      );
+    }
+  }
+
+  function selectRange(hours) {
+    if (state.hours === hours) return;
+    state.hours = hours;
+    updateRangeButtons();
+    try {
+      const url = new URL(location.href);
+      url.searchParams.set("hours", String(hours));
+      history.replaceState(null, "", url);
+    } catch (err) {
+      /* file:// 等环境下忽略 */
+    }
+    if (state.loading) {
+      state.reloadQueued = true;
+      return;
+    }
+    load();
   }
 
   function renderEmpty() {
@@ -208,13 +256,13 @@
     pill.classList.toggle("is-online", online);
     pill.querySelector(".live-label").textContent = online ? "在线" : "离线";
 
-    node.querySelector(".chart-title").textContent = `最近 ${formatHours(
+    node.querySelector(".chart-title").textContent = `最近 ${formatSpan(
       payload.hours
-    )} 小时`;
+    )}`;
     const axisStart = node.querySelector(".axis-start");
     const axisMid = node.querySelector(".axis-mid");
-    axisStart.textContent = `${formatHours(payload.hours)} 小时前`;
-    axisMid.textContent = `${formatHours(payload.hours / 2)} 小时前`;
+    axisStart.textContent = `${formatSpan(payload.hours)}前`;
+    axisMid.textContent = `${formatSpan(payload.hours / 2)}前`;
 
     node.querySelector(".card-foot").textContent = sensor.lastSeen
       ? `最后收到数据：${relativeTime(sensor.lastSeen)}`
@@ -225,7 +273,7 @@
       "aria-label",
       `${sensor.name}：温度 ${formatTemp(currentTemp)} 摄氏度，湿度 ${formatHum(
         currentHum
-      )}%，最近 ${formatHours(payload.hours)} 小时趋势`
+      )}%，最近 ${formatSpan(payload.hours)}趋势`
     );
 
     drawChart(plot, sensor, payload);
@@ -490,11 +538,15 @@
     },
   ];
 
-  function makeDemoPayload() {
+  function makeDemoPayload(hours) {
     const now = Math.floor(Date.now() / 1000);
-    const hours = 24;
-    const start = now - hours * 3600;
-    const step = 300;
+    const span = hours || 24;
+    const start = now - span * 3600;
+    // 保持大约 288 个采样点，避免长区间时前端数据量过大。
+    const step = Math.max(
+      300,
+      Math.round(((span * 3600) / 288) / 300) * 300
+    );
 
     const sensors = DEMO_SENSORS.map((spec, index) => {
       const random = mulberry32(0x9e3779b9 + index * 7919);
@@ -538,7 +590,7 @@
 
     return {
       server_time: now,
-      history_hours: hours,
+      history_hours: span,
       demo: true,
       sensors,
     };
@@ -605,6 +657,14 @@
     return Number.isInteger(hours) ? String(hours) : hours.toFixed(1);
   }
 
+  function formatSpan(hours) {
+    if (hours >= 168) {
+      const days = hours / 24;
+      return `${Number.isInteger(days) ? days : days.toFixed(1)} 天`;
+    }
+    return `${formatHours(hours)} 小时`;
+  }
+
   function toNum(value) {
     if (value == null || value === "") return null;
     const num = Number(value);
@@ -655,6 +715,13 @@
   /* ------------------------------------------------------------------ */
 
   el.refresh.addEventListener("click", () => load());
+
+  el.ranges.addEventListener("click", (event) => {
+    const button = event.target.closest(".range-btn");
+    if (!button) return;
+    const hours = Number(button.dataset.hours);
+    if (Number.isFinite(hours) && hours > 0) selectRange(hours);
+  });
 
   document.addEventListener("visibilitychange", () => {
     if (

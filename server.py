@@ -25,7 +25,7 @@ import threading
 import time
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 ROOT = Path(__file__).resolve().parent
 PUBLIC_DIR = ROOT / "public"
@@ -33,7 +33,10 @@ DEFAULT_CONFIG = ROOT / "config" / "config.json"
 DEFAULT_DB = ROOT / "data" / "bthome.sqlite3"
 DEFAULT_DEMO_DB = ROOT / "data" / "demo.sqlite3"
 BUCKET_SECONDS = 300
-RETENTION_SECONDS = 7 * 24 * 3600
+TARGET_BUCKETS = 288
+# 保留一个月多一点的数据，保证“最近一个月”能取到完整区间。
+RETENTION_SECONDS = 31 * 24 * 3600
+MAX_HISTORY_HOURS = RETENTION_SECONDS / 3600.0
 
 PALETTE = ["#f59e0b", "#a78bfa", "#34d399", "#f472b6", "#38bdf8", "#fb7185"]
 
@@ -159,7 +162,7 @@ def load_config(path):
 
     try:
         config["history_hours"] = max(
-            1.0, min(float(config.get("history_hours") or 24), 168.0)
+            1.0, min(float(config.get("history_hours") or 24), MAX_HISTORY_HOURS)
         )
     except (TypeError, ValueError):
         config["history_hours"] = 24.0
@@ -316,7 +319,7 @@ class Store:
             ).fetchone()
         return dict(row) if row else None
 
-    def readings_since(self, address, since):
+    def readings_since(self, address, since, bucket_seconds=BUCKET_SECONDS):
         with self._lock:
             rows = self._conn.execute(
                 """
@@ -328,7 +331,7 @@ class Store:
                 GROUP BY bucket
                 ORDER BY bucket
                 """,
-                (BUCKET_SECONDS, BUCKET_SECONDS, address, since),
+                (bucket_seconds, bucket_seconds, address, since),
             ).fetchall()
         return [
             {
@@ -350,6 +353,13 @@ class Store:
         with self._lock:
             self._conn.execute("DELETE FROM readings WHERE ts < ?", (before,))
             self._conn.commit()
+
+
+def bucket_for(hours):
+    """根据时间跨度选择聚合粒度，让每个区间大约有 TARGET_BUCKETS 个点。"""
+    raw = (hours * 3600.0) / TARGET_BUCKETS
+    steps = max(1, int(round(raw / BUCKET_SECONDS)))
+    return steps * BUCKET_SECONDS
 
 
 def _round(value, digits=2):
@@ -401,14 +411,31 @@ def record_packet(store, config, address, device_name, temperature, humidity):
 # ---------------------------------------------------------------------------
 
 
-def build_payload(store, config, demo=False):
+def parse_hours(query):
+    """从查询串中解析 ?hours=，非法或缺省时返回 None（使用默认区间）。"""
+    values = parse_qs(query).get("hours")
+    if not values:
+        return None
+    try:
+        value = float(values[0])
+    except (TypeError, ValueError):
+        return None
+    return value if value > 0 else None
+
+
+def build_payload(store, config, demo=False, hours=None):
     now = time.time()
-    hours = float(config["history_hours"])
+    try:
+        requested = float(hours) if hours is not None else float(config["history_hours"])
+    except (TypeError, ValueError):
+        requested = float(config["history_hours"])
+    hours = max(1.0, min(requested, MAX_HISTORY_HOURS))
     since = now - hours * 3600
+    bucket_seconds = bucket_for(hours)
     sensors = []
 
     for sensor in store.sensors():
-        readings = store.readings_since(sensor["address"], since)
+        readings = store.readings_since(sensor["address"], since, bucket_seconds)
         latest = store.latest(sensor["address"])
         last_seen = sensor["last_seen"]
         if latest is not None:
@@ -437,6 +464,7 @@ def build_payload(store, config, demo=False):
     return {
         "server_time": round(now, 3),
         "history_hours": hours,
+        "bucket_seconds": bucket_seconds,
         "demo": demo,
         "sensors": sensors,
     }
@@ -449,10 +477,14 @@ class DashboardHandler(SimpleHTTPRequestHandler):
     demo = False
 
     def do_GET(self):
-        route = urlsplit(self.path).path
+        split = urlsplit(self.path)
+        route = split.path
 
         if route == "/api/readings":
-            self._send_json(build_payload(self.store, self.config, self.demo))
+            hours = parse_hours(split.query)
+            self._send_json(
+                build_payload(self.store, self.config, self.demo, hours)
+            )
             return
 
         if route == "/api/health":
@@ -568,7 +600,7 @@ def seed_demo(store):
         return
 
     now = time.time()
-    start = now - 24 * 3600
+    start = now - RETENTION_SECONDS
 
     for order, spec in enumerate(DEMO_SPECS):
         address, name, color, device, base_t, amp_t, base_h, amp_h = spec
@@ -577,7 +609,7 @@ def seed_demo(store):
         drift_t = 0.0
         drift_h = 0.0
 
-        for step in range(289):
+        for step in range(int(RETENTION_SECONDS // 300) + 1):
             ts = start + step * 300
             local = time.localtime(ts)
             hour = local.tm_hour + local.tm_min / 60.0
@@ -606,7 +638,7 @@ def seed_demo(store):
                 address, ts, round(temperature, 2), round(humidity, 2)
             )
 
-    log("已生成 24 小时演示数据")
+    log("已生成演示数据（覆盖最近 31 天）")
 
 
 # ---------------------------------------------------------------------------
