@@ -33,6 +33,8 @@
     demoForced: params.has("demo") || location.protocol === "file:",
   };
 
+  let timerId = null;
+
   function initialHours() {
     const value = Number(params.get("hours"));
     return Number.isFinite(value) && value > 0
@@ -723,6 +725,19 @@
     if (Number.isFinite(hours) && hours > 0) selectRange(hours);
   });
 
+  // 启动轮询
+  function startPolling() {
+    if (timerId !== null) return; // 防止重复创建定时器
+    timerId = setInterval(load, REFRESH_MS);
+  }
+
+  // 停止轮询
+  function stopPolling() {
+    if (timerId !== null) {
+      clearInterval(timerId);
+      timerId = null;
+    }
+  }
   document.addEventListener("visibilitychange", () => {
     if (
       document.visibilityState === "visible" &&
@@ -731,8 +746,13 @@
     ) {
       load();
     }
+    if (document.visibilityState === "visible") {
+        startPolling();
+      } else {
+        stopPolling();
+      }
   });
 
-  setInterval(load, REFRESH_MS);
+  startPolling();
   load();
 })();
