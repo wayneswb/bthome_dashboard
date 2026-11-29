@@ -1,2 +1,4 @@
 bleak>=0.22
-fastapi[standard]
+fastapi
+uvicorn
+pydantic-settings
