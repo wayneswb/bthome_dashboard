@@ -5,16 +5,15 @@
 同时提供静态页面和 /api/readings 接口。
 
 预览（不需要蓝牙）:
-    python3 server.py --demo
+    edit .env, set demo = True
+    python3 server.py
 
 正式运行（需要 bleak）:
     uv run --with bleak server.py
     # 或 pip3 install --user bleak && python3 server.py
 """
 
-import argparse
 import asyncio
-import functools
 import hashlib
 import json
 import math
@@ -23,14 +22,41 @@ import sqlite3
 import struct
 import threading
 import time
-from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from contextlib import asynccontextmanager
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
+from fastapi.staticfiles import StaticFiles
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs
+from pydantic_settings import BaseSettings, SettingsConfigDict
+import uvicorn
+
+class Settings(BaseSettings):
+    # 来自 config.yaml 的结构化配置
+    app_name: str = "Home Dashboard"
+
+    # 来自 .env 或环境变量的敏感配置
+    config_path: str
+    db_path: str
+    public_path: str
+    demo: bool
+
+    host: str
+    port: int
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        # 允许用双下划线在 .env 中覆盖嵌套结构，例如 MODEL__BATCH_SIZE=32
+        env_nested_delimiter="__",
+        extra="ignore",
+    )
+
+setting = Settings()
 
 ROOT = Path(__file__).resolve().parent
-PUBLIC_DIR = ROOT / "public"
-DEFAULT_CONFIG = ROOT / "config" / "config.json"
-DEFAULT_DB = ROOT / "data" / "bthome.sqlite3"
+PUBLIC_DIR = Path(setting.public_path)
+CONFIG_PATH = Path(setting.config_path)
 DEFAULT_DEMO_DB = ROOT / "data" / "demo.sqlite3"
 BUCKET_SECONDS = 300
 TARGET_BUCKETS = 288
@@ -67,7 +93,6 @@ OBJECT_SIZES = {
 
 _seen_devices = set()
 _unmatched_devices = set()
-
 
 def log(message):
     print(f"[{time.strftime('%H:%M:%S')}] {message}", flush=True)
@@ -172,6 +197,8 @@ def load_config(path):
     config["sensors"] = sensors if isinstance(sensors, list) else []
     return config
 
+
+config = load_config(CONFIG_PATH)
 
 def sensor_patterns(sensor_config):
     raw = sensor_config.get("match")
@@ -406,11 +433,6 @@ def record_packet(store, config, address, device_name, temperature, humidity):
     store.add_reading(address, now, temperature, humidity)
 
 
-# ---------------------------------------------------------------------------
-# API
-# ---------------------------------------------------------------------------
-
-
 def parse_hours(query):
     """从查询串中解析 ?hours=，非法或缺省时返回 None（使用默认区间）。"""
     values = parse_qs(query).get("hours")
@@ -470,71 +492,34 @@ def build_payload(store, config, demo=False, hours=None):
     }
 
 
-class DashboardHandler(SimpleHTTPRequestHandler):
-    protocol_version = "HTTP/1.1"
-    store = None
-    config = None
-    demo = False
-
-    def do_GET(self):
-        split = urlsplit(self.path)
-        route = split.path
-
-        if route == "/api/readings":
-            hours = parse_hours(split.query)
-            self._send_json(
-                build_payload(self.store, self.config, self.demo, hours)
-            )
-            return
-
-        if route == "/api/health":
-            self._send_json(
-                {
-                    "ok": True,
-                    "sensors": self.store.sensor_count(),
-                    "time": round(time.time(), 3),
-                }
-            )
-            return
-
-        super().do_GET()
-
-    def _send_json(self, payload):
-        body = json.dumps(
-            payload, ensure_ascii=False, separators=(",", ":")
-        ).encode("utf-8")
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-
-    def end_headers(self):
-        if not urlsplit(self.path).path.startswith("/api/"):
-            self.send_header("Cache-Control", "no-cache")
-        super().end_headers()
-
-    def log_message(self, fmt, *args):
-        if "/api/" in (self.path or ""):
-            return
-        super().log_message(fmt, *args)
+def build_response(payload):
+    custom_headers={
+        "Content-Type": "application/json; charset=utf-8",
+        "Cache-Control": "no-store, no-cache",
+    }
+    return JSONResponse(content=payload, headers=custom_headers)
 
 
 # ---------------------------------------------------------------------------
 # BLE scanning
 # ---------------------------------------------------------------------------
 
+class BLEScanner():
+    def __init__(self, store, config):
+        try:
+            from bleak import BleakScanner
+        except ImportError:
+            log("未安装 bleak，无法扫描蓝牙。")
+            log("请运行：uv run --with bleak server.py")
+            return
 
-def scan_ble(store, config):
-    try:
-        from bleak import BleakScanner
-    except ImportError:
-        log("未安装 bleak，无法扫描蓝牙。")
-        log("请运行：uv run --with bleak server.py")
-        return
+        self.loop = None
+        self.task = None
+        self.ready = threading.Event()
+        # 在后台线程启动事件循环（不阻塞主线程）
+        self.thread = threading.Thread(target=self.start_background_loop, daemon=True, name='BLE scaner')
 
-    def on_detection(device, advertisement):
+    def on_detection(self, device, advertisement):
         service_data = getattr(advertisement, "service_data", None) or {}
         for uuid, data in service_data.items():
             key = str(uuid).lower().split('-')[0]
@@ -562,16 +547,20 @@ def scan_ble(store, config):
                 )
 
             record_packet(
-                store, config, address, name, temperature, humidity
+                app.state.store, config, address, name, temperature, humidity
             )
 
-    async def run():
+    async def run(self):
+        self.ble_task = asyncio.current_task()
+        self.ready.set()
         while True:
             try:
-                async with BleakScanner(detection_callback=on_detection):
+                from bleak import BleakScanner
+                async with BleakScanner(detection_callback=self.on_detection):
                     log("BLE 扫描已启动（Ctrl+C 停止）")
                     await asyncio.sleep(3600)
             except asyncio.CancelledError:
+                log("BLE 扫描停止")
                 raise
             except Exception as exc:  # 蓝牙被关闭 / 权限不足等
                 hint = ""
@@ -580,7 +569,24 @@ def scan_ble(store, config):
                 log(f"BLE 扫描失败：{exc}{hint}；5 秒后重试")
                 await asyncio.sleep(5)
 
-    asyncio.run(run())
+    def start_background_loop(self):
+        self.loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(self.loop)
+        try:
+            self.loop.run_until_complete(self.run())
+        except asyncio.CancelledError:
+            pass
+        finally:
+            self.loop.close()
+
+    def start(self):
+        self.thread.start()
+        self.ready.wait(timeout=5)
+
+    def stop(self):
+        if self.loop and self.task:
+            self.loop.call_soon_threadsafe(self.task.cancel)
+            self.thread.join(timeout=5)
 
 
 # ---------------------------------------------------------------------------
@@ -642,93 +648,54 @@ def seed_demo(store):
 
 
 # ---------------------------------------------------------------------------
-# Main
+# API
 # ---------------------------------------------------------------------------
 
-
-def parse_args():
-    parser = argparse.ArgumentParser(description="BTHome v2 家庭温湿度看板")
-    parser.add_argument("--host", default="127.0.0.1", help="监听地址")
-    parser.add_argument("--port", type=int, default=8000, help="监听端口")
-    parser.add_argument("--config", default=str(DEFAULT_CONFIG), help="配置文件路径")
-    parser.add_argument("--db", default=None, help="SQLite 数据库路径")
-    parser.add_argument(
-        "--demo",
-        action="store_true",
-        help="使用演示数据（不扫描蓝牙，默认写入 data/demo.sqlite3）",
-    )
-    parser.add_argument(
-        "--no-ble",
-        action="store_true",
-        help="只提供静态页面和 API，不扫描蓝牙",
-    )
-    return parser.parse_args()
-
-
-def main():
-    args = parse_args()
-    config = load_config(Path(args.config))
-
-    if args.db:
-        db_path = Path(args.db)
-    elif args.demo:
-        db_path = DEFAULT_DEMO_DB
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    database_path = setting.db_path
+    app.state.demo = setting.demo
+    if app.state.demo:
+        database_path = DEFAULT_DEMO_DB
         # 每次演示都重新生成 24 小时数据，避免看到上次运行留下的旧数据。
         for suffix in ("", "-wal", "-shm"):
             stale = Path(str(DEFAULT_DEMO_DB) + suffix)
             if stale.exists():
                 stale.unlink()
-    else:
-        db_path = DEFAULT_DB
+
+    app.state.store = Store(Path(database_path))
+    app.state.store.prune(time.time() - RETENTION_SECONDS)
+    if app.state.demo:
+        seed_demo(app.state.store)
+
+    ble_scanner = BLEScanner(app.state.store, config)
+    ble_scanner.start()
 
     if not PUBLIC_DIR.exists():
         raise SystemExit(f"找不到静态目录：{PUBLIC_DIR}")
 
-    store = Store(db_path)
-    store.prune(time.time() - RETENTION_SECONDS)
-    if args.demo:
-        seed_demo(store)
+    yield
 
-    DashboardHandler.store = store
-    DashboardHandler.config = config
-    DashboardHandler.demo = args.demo
+    ble_scanner.stop()
 
-    handler = functools.partial(DashboardHandler, directory=str(PUBLIC_DIR))
-    try:
-        server = ThreadingHTTPServer((args.host, args.port), handler)
-    except OSError as exc:
-        store.close()
-        raise SystemExit(f"无法监听 {args.host}:{args.port}：{exc}")
-    display_host = "127.0.0.1" if args.host in ("0.0.0.0", "::") else args.host
-    log(f"看板地址：http://{display_host}:{args.port}")
 
-    if args.demo or args.no_ble:
-        if args.demo:
-            log("运行在演示模式，不扫描蓝牙")
-        try:
-            server.serve_forever()
-        except KeyboardInterrupt:
-            log("正在退出…")
-        finally:
-            server.server_close()
-            store.close()
-        return
+app = FastAPI(lifespan=lifespan)
 
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
+@app.get("/api/readings")
+def get_reading(request: Request):
+    hours = parse_hours(request.url.query)
+    return build_response(build_payload(app.state.store, config, app.state.demo, hours))
 
-    try:
-        # scan_ble 只在无法扫描（如未安装 bleak）时返回；此时继续提供页面。
-        scan_ble(store, config)
-        log("BLE 扫描未运行；页面和 API 仍然可用，按 Ctrl+C 退出")
-        thread.join()
-    except KeyboardInterrupt:
-        log("正在退出…")
-    finally:
-        server.shutdown()
-        server.server_close()
-        store.close()
+@app.get("/api/health")
+def get_health(request: Request):
+    return build_response(payload={
+        "ok": True,
+        "sensors": app.state.store.sensor_count(),
+        "time": round(time.time(), 3),
+    })
+
+app.mount("/", StaticFiles(directory=setting.public_path, html=True), name="home")
 
 
 if __name__ == "__main__":
-    main()
+  uvicorn.run("server:app", host=setting.host, port=setting.port, reload=True)
