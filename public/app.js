@@ -443,8 +443,6 @@
       crosshair.hidden = false;
       tooltip.hidden = false;
       crosshair.style.left = `${xPct}%`;
-      tooltip.style.left = `${clamp(xPct, 6, 94)}%`;
-      tooltip.classList.toggle("flip-left", xPct > 78);
 
       ttTime.textContent = shortDateTime(reading.t);
       ttTemp.textContent =
@@ -454,7 +452,18 @@
       ttHum.textContent =
         reading.humidity == null
           ? "湿度 —"
-          : `${reading.humidity.toFixed(1)} %`;
+              : `${reading.humidity.toFixed(1)} %`;
+
+      const plotWidth = plot.clientWidth;
+      const tooltipWidth = tooltip.offsetWidth;
+
+      if (xPct + 100 * tooltipWidth / plotWidth > 99) {
+        tooltip.style.left = "auto";
+        tooltip.style.right = "0%";
+      } else {
+        tooltip.style.left = `${xPct}%`;
+        tooltip.style.right = "auto";
+      }
     }
 
     function hide() {

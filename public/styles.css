@@ -528,13 +528,8 @@ h1 {
   font-size: 10.5px;
   white-space: nowrap;
   pointer-events: none;
-  transform: translateX(-50%);
   backdrop-filter: blur(8px);
   -webkit-backdrop-filter: blur(8px);
-}
-
-.chart-tooltip.flip-left {
-  transform: translateX(calc(-100% - 4px));
 }
 
 .tt-time {
